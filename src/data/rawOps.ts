@@ -12,6 +12,8 @@ export type Op =
   | { type: 'undo' }
   | { type: 'replace'; index: number; event: MatchEvent }
   | { type: 'delete'; index: number }
+  /** Put back a whole earlier list (what UNDO does when it has a remembered step). */
+  | { type: 'restore'; raw: unknown[] }
   | { type: 'none' };
 
 export function applyOp(raw: unknown[], clean: CleanEvents, op: Op): unknown[] {
@@ -37,6 +39,8 @@ export function applyOp(raw: unknown[], clean: CleanEvents, op: Op): unknown[] {
       if (at === undefined) throw new RangeError(`No event at ${op.index}`);
       return [...raw.slice(0, at), ...raw.slice(at + 1)];
     }
+    case 'restore':
+      return op.raw.slice();
     case 'none':
       return raw.slice();
   }

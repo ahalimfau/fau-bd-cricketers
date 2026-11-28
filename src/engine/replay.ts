@@ -305,11 +305,13 @@ function applyBall(
       let incoming: PlayerId | undefined;
       if (!willBeAllOut && wk.newBatterId) {
         const prior = inn.batters.find((x) => x.id === wk.newBatterId);
-        if (prior && (prior.out || prior.balls > 0 || prior.id === partner)) {
+        // A batter who retired not out earlier is allowed back in.
+        const returning = !!prior && prior.retired && !prior.out;
+        if (prior && !returning && (prior.out || prior.balls > 0 || prior.id === partner)) {
           warnings.push(`${where}: the new batter has already batted.`);
         }
         incoming = wk.newBatterId;
-        batter(inn, incoming);
+        batter(inn, incoming).retired = false;
       }
       if (outWasStriker) inn.strikerId = incoming;
       else inn.nonStrikerId = incoming;
@@ -452,12 +454,26 @@ export function replay(meta: MatchMeta, events: MatchEvent[]): MatchState {
         swap(inn);
         return;
       case 'retire': {
+        // Retired not out: the batter leaves, a replacement takes the same end,
+        // and nothing is added to the wickets. The retired batter stays "not
+        // out" and may be sent back in later (see the new-batter checks).
         if (e.playerId !== inn.strikerId && e.playerId !== inn.nonStrikerId) {
           warnings.push(`Innings ${e.inn}: retired player isn't batting. Ignored.`);
           return;
         }
+        const partner = e.playerId === inn.strikerId ? inn.nonStrikerId : inn.strikerId;
+        if (e.replacementId === e.playerId || e.replacementId === partner) {
+          warnings.push(`Innings ${e.inn}: the replacement is already batting. Ignored.`);
+          return;
+        }
+        const back = inn.batters.find((x) => x.id === e.replacementId);
+        if (back?.out) {
+          warnings.push(`Innings ${e.inn}: the replacement was already out. Ignored.`);
+          return;
+        }
         batter(inn, e.playerId).retired = true;
-        batter(inn, e.replacementId);
+        // A batter who retired earlier and now returns is batting again.
+        batter(inn, e.replacementId).retired = false;
         if (inn.strikerId === e.playerId) inn.strikerId = e.replacementId;
         else inn.nonStrikerId = e.replacementId;
         return;

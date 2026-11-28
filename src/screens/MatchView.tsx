@@ -34,7 +34,7 @@ export function MatchView() {
   const [msg, setMsg] = useState<string | null>(null);
   const prev = useRef<MatchEvent[] | null>(null);
   const onError = useCallback((m: string) => setMsg(m), []);
-  const write = useMatchWriter(match, onError);
+  const { write } = useMatchWriter(match, onError);
 
   // "Score corrected" note for viewers when the scorer undoes or edits a ball.
   useEffect(() => {

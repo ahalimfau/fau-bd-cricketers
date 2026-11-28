@@ -439,10 +439,15 @@ export function OopsSheet({
     }
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const target = balls.find((b) => b.eventIndex === index);
+  // `index` is remembered state, so it can lag behind the match: after UNDO, a
+  // delete, or a page refresh the ball it points at may no longer exist.
+  // Reading it blindly is what used to blank the whole screen, so fall back to
+  // the latest ball instead.
+  const at = index === undefined ? undefined : balls.some((b) => b.eventIndex === index) ? index : lastBall?.eventIndex;
+  const target = balls.find((b) => b.eventIndex === at);
   const f = fielderId ? ctx.state.fielding[fielderId] : undefined;
   const drops = (f?.drops ?? 0) + (type === 'drop' ? 1 : 0);
-  const existing = index !== undefined ? (ctx.events[index] as BallEvent).oops?.length ?? 0 : 0;
+  const existing = at !== undefined ? ((ctx.events[at] as BallEvent | undefined)?.oops?.length ?? 0) : 0;
 
   return (
     <Sheet open={open} onClose={onClose} title="Fielding oops">
@@ -471,7 +476,7 @@ export function OopsSheet({
                 setIndex(b.eventIndex);
                 setChoosing(false);
               }}
-              className={`flex min-h-11 items-center gap-2 rounded-xl border-[1.5px] px-3 text-left text-sm ${b.eventIndex === index ? 'border-green bg-green-tint' : 'border-line'}`}
+              className={`flex min-h-11 items-center gap-2 rounded-xl border-[1.5px] px-3 text-left text-sm ${b.eventIndex === at ? 'border-green bg-green-tint' : 'border-line'}`}
             >
               <strong className="w-10 flex-none">{ballNo(b)}</strong>
               <span className="truncate">{describeEvent(ctx.events[b.eventIndex], ctx.name)}</span>
@@ -483,7 +488,7 @@ export function OopsSheet({
               setIndex(undefined);
               setChoosing(false);
             }}
-            className={`min-h-11 rounded-xl border-[1.5px] px-3 text-left text-sm ${index === undefined ? 'border-green bg-green-tint' : 'border-line'}`}
+            className={`min-h-11 rounded-xl border-[1.5px] px-3 text-left text-sm ${at === undefined ? 'border-green bg-green-tint' : 'border-line'}`}
           >
             Not tied to a ball
           </button>
@@ -514,7 +519,7 @@ export function OopsSheet({
         </Banner>
       )}
       {existing >= 5 && <Banner tone="red">This ball already has 5 oops. Pick another ball.</Banner>}
-      <Actions onCancel={onClose} onOk={() => type && fielderId && onSave({ type, fielderId }, index)} ok={!!type && !!fielderId && existing < 5} okLabel="Save oops" danger />
+      <Actions onCancel={onClose} onOk={() => type && fielderId && onSave({ type, fielderId }, at)} ok={!!type && !!fielderId && existing < 5} okLabel="Save oops" danger />
     </Sheet>
   );
 }
@@ -812,27 +817,70 @@ export function NewBatterSheet({ open, ctx, onClose, onPick }: { open: boolean; 
 
 // ---------- Retire ----------
 
-export function RetireSheet({ open, ctx, onClose, onRetire }: { open: boolean; ctx: Ctx; onClose: () => void; onRetire: (playerId: string, replacementId: string) => void }) {
+/**
+ * A batter leaves the crease NOT OUT and a replacement takes their place.
+ * It is not a wicket: the wickets column doesn't change, the batter keeps their
+ * runs, shows as "retired not out", and can be sent back in later.
+ */
+export function RetireSheet({
+  open,
+  ctx,
+  initialWho,
+  onClose,
+  onRetire,
+}: {
+  open: boolean;
+  ctx: Ctx;
+  initialWho?: string;
+  onClose: () => void;
+  onRetire: (playerId: string, replacementId: string) => void;
+}) {
   const [who, setWho] = useState<string | undefined>();
   const [rep, setRep] = useState<string | undefined>();
   useEffect(() => {
     if (open) {
-      setWho(ctx.inn.strikerId);
+      setWho(initialWho ?? ctx.inn.strikerId);
       setRep(undefined);
     }
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
   const s = ctx.inn.strikerId ?? '';
   const n = ctx.inn.nonStrikerId ?? '';
+  const stat = (id: string) => {
+    const b = ctx.inn.batters.find((x) => x.id === id);
+    return b ? `${b.runs} (${b.balls})` : undefined;
+  };
+  const back = (id: string) => ctx.inn.batters.find((x) => x.id === id)?.retired === true;
+  const pool = availableBatters(ctx.meta, ctx.inn);
   return (
     <Sheet open={open} onClose={onClose} title="Retire a batter">
-      <p className="-mt-2 text-sm text-muted">Retired not out. It isn't a wicket, and they can bat again later.</p>
+      <p className="-mt-2 text-sm text-muted">
+        Retired <strong>not out</strong>. It is not a wicket (wickets stay at {ctx.inn.wickets}), the batter keeps their runs, and they can come back in later.
+      </p>
       <Section label="Who retires?">
-        <Choice value={who} onChange={setWho} options={[{ value: s, label: ctx.name(s) }, { value: n, label: ctx.name(n) }]} />
+        <Choice
+          value={who}
+          onChange={setWho}
+          options={[
+            { value: s, label: ctx.name(s), sub: stat(s) },
+            { value: n, label: ctx.name(n), sub: stat(n) },
+          ]}
+        />
       </Section>
-      <Section label="Replacement">
-        <PlayerPick players={playersOf(ctx, availableBatters(ctx.meta, ctx.inn))} selected={rep} onPick={setRep} tone="A" />
+      <Section label="Who comes in?">
+        <PlayerPick
+          players={playersOf(ctx, pool)}
+          selected={rep}
+          onPick={setRep}
+          tone="A"
+          note={(id) => (back(id) ? `back · ${stat(id)}` : ' ')}
+        />
       </Section>
-      <Actions onCancel={onClose} onOk={() => who && rep && onRetire(who, rep)} ok={!!who && !!rep} okLabel="Retire" />
+      <Actions
+        onCancel={onClose}
+        onOk={() => who && rep && onRetire(who, rep)}
+        ok={!!who && !!rep}
+        okLabel={who && rep ? `${ctx.name(who)} retires, ${ctx.name(rep)} in` : 'Pick who comes in'}
+      />
     </Sheet>
   );
 }

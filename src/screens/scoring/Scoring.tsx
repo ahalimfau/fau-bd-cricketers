@@ -13,6 +13,7 @@ import { canManage, canScore } from '../../config/roles';
 import { useApp, useMatch } from '../../data/hooks';
 import { useMatchWriter } from '../../data/useMatchWriter';
 import type { Op } from '../../data/rawOps';
+import { ErrorBoundary } from '../../ui/ErrorBoundary';
 import { BackButton, Banner, Loading, Page, Sheet, btn, chipCls, pad } from '../../ui/kit';
 import { figures, matchTitle, rate, requiredRate, scoreText, situation, teamName } from '../../ui/cricket';
 import {
@@ -39,7 +40,7 @@ type SheetState =
   | { kind: 'bowlerFix'; index: number; current: string }
   | { kind: 'openers' }
   | { kind: 'newBatter' }
-  | { kind: 'retire' }
+  | { kind: 'retire'; who?: string }
   | { kind: 'more' }
   | { kind: 'timeline' }
   | { kind: 'endInnings' }
@@ -51,6 +52,8 @@ interface Toast {
   text: string;
   error?: boolean;
   boundary?: 4 | 6;
+  /** No UNDO button on this one (e.g. the "Undone" note itself). */
+  noUndo?: boolean;
 }
 
 const RUNS = [0, 1, 2, 3, 4, 6];
@@ -73,10 +76,17 @@ export function Scoring() {
   useEffect(() => () => window.clearTimeout(toastTimer.current), []);
 
   const onError = useCallback((msg: string) => showToast({ text: msg, error: true }, 8000), [showToast]);
-  const write = useMatchWriter(match, onError);
+  const { write, undo: undoLast, canUndo } = useMatchWriter(match, onError);
 
   const events = match?.clean.events;
   const state = useMemo(() => (match && events ? replay(match.meta, events) : null), [match, events]);
+
+  // A fix sheet that points at an entry which no longer exists (undone or
+  // deleted, here or on another phone) has nothing left to show: close it.
+  useEffect(() => {
+    if (!events) return;
+    if ((sheet?.kind === 'edit' || sheet?.kind === 'bowlerFix') && sheet.index >= events.length) setSheet(null);
+  }, [sheet, events]);
 
   if (!app.auth.ready || !live.ready) return <Page><Loading /></Page>;
   if (!canScore(app.auth.role)) {
@@ -121,10 +131,12 @@ export function Scoring() {
   const over = inn.overList[inn.overList.length - 1];
   const close = () => setSheet(null);
 
+  // `text` is also what UNDO calls this step ("Undone: <text>").
   const run = (op: Op, text: string, extra?: Partial<Toast>) => {
-    write(op);
+    write(op, undefined, text);
     showToast({ text, ...extra });
   };
+  const describeAt = (index: number) => (events[index] ? describeEvent(events[index], app.name) : 'entry');
   const record = (e: MatchEvent | MatchEvent[], boundary?: 4 | 6) => {
     const list = Array.isArray(e) ? e : [e];
     const striker = inn.strikerId;
@@ -133,11 +145,13 @@ export function Scoring() {
     run({ type: 'append', events: list }, who + desc, { boundary });
     close();
   };
+  // Reverses the last thing done, whatever it was: a ball, a wicket, a fix, a delete, a retire.
   const undo = () => {
-    if (events.length === 0) return;
-    const last = events[events.length - 1];
-    run({ type: 'undo' }, `Undone: ${describeEvent(last, app.name)}`);
+    const r = undoLast();
     close();
+    if (!r) return;
+    const what = r.label ?? (r.removed ? describeEvent(r.removed, app.name) : 'last entry');
+    showToast({ text: `Undone: ${what}`, noUndo: true });
   };
   const tapRun = (r: number) =>
     record({ kind: 'ball', inn: inn.number, runsBat: r, ...(r === 4 || r === 6 ? { boundary: true } : {}), ts: Date.now() }, r === 4 || r === 6 ? (r as 4 | 6) : undefined);
@@ -148,13 +162,15 @@ export function Scoring() {
   const rrr = requiredRate(meta, state);
   const chase = state.current === 2 && inn.started && !state.complete;
   const batters = [inn.strikerId, inn.nonStrikerId].filter((x): x is string => !!x);
+  // Retiring is allowed whenever two batters are in, including between overs
+  // (when the pad is waiting for the next bowler).
+  const canRetire = !state.complete && !inningsOver && inn.started && batters.length === 2;
 
   const fixNewBatter = (newId: string) => {
     for (let i = events.length - 1; i >= 0; i--) {
       const e = events[i];
       if (e.inn === inn.number && e.kind === 'ball' && e.wicket && !e.wicket.newBatterId) {
-        write({ type: 'replace', index: i, event: { ...e, wicket: { ...e.wicket, newBatterId: newId } } });
-        showToast({ text: `${app.name(newId)} comes in` });
+        run({ type: 'replace', index: i, event: { ...e, wicket: { ...e.wicket, newBatterId: newId } } }, `${app.name(newId)} comes in`);
         close();
         return;
       }
@@ -198,21 +214,31 @@ export function Scoring() {
             const b = inn.batters.find((x) => x.id === bid);
             const on = bid === inn.strikerId;
             return (
-              <button
-                key={bid}
-                type="button"
-                onClick={() => !blocked && record({ kind: 'swapStrike', inn: inn.number })}
-                aria-label={`${app.name(bid)}${on ? ', on strike' : ''}. Tap to swap strike.`}
-                className="flex h-[clamp(34px,5dvh,42px)] w-full items-center gap-1.5 text-left"
-              >
-                <span className="w-3 flex-none font-extrabold text-green">{on ? '*' : ''}</span>
-                <span className={`min-w-0 flex-1 truncate text-base ${on ? 'font-extrabold' : 'font-medium'}`}>{app.name(bid)}</span>
-                <span className="font-display text-lg font-extrabold">{b?.runs ?? 0}</span>
-                <span className="w-10 flex-none text-sm text-muted">({b?.balls ?? 0})</span>
-                <span className="flex-none text-right text-xs text-muted">
-                  {b?.fours ?? 0}×4 {b?.sixes ?? 0}×6
-                </span>
-              </button>
+              <div key={bid} className="flex h-[clamp(36px,5.4dvh,44px)] w-full items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => !blocked && record({ kind: 'swapStrike', inn: inn.number })}
+                  aria-label={`${app.name(bid)}${on ? ', on strike' : ''}. Tap to swap strike.`}
+                  className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left"
+                >
+                  <span className="w-3 flex-none font-extrabold text-green">{on ? '*' : ''}</span>
+                  <span className={`min-w-0 flex-1 truncate text-base ${on ? 'font-extrabold' : 'font-medium'}`}>{app.name(bid)}</span>
+                  <span className="font-display text-lg font-extrabold">{b?.runs ?? 0}</span>
+                  <span className="w-10 flex-none text-sm text-muted">({b?.balls ?? 0})</span>
+                  <span className="hidden flex-none text-right text-xs text-muted min-[400px]:inline">
+                    {b?.fours ?? 0}×4 {b?.sixes ?? 0}×6
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!canRetire}
+                  onClick={() => setSheet({ kind: 'retire', who: bid })}
+                  aria-label={`Retire ${app.name(bid)} (not out) and bring in a replacement`}
+                  className="flex h-9 flex-none items-center rounded-full border-[1.5px] border-line bg-white px-2.5 text-xs font-bold text-ink active:bg-line disabled:opacity-35"
+                >
+                  Retire
+                </button>
+              </div>
             );
           })}
         </section>
@@ -282,7 +308,7 @@ export function Scoring() {
                 Leaked?
               </button>
             )}
-            {!toast.error && !toast.text.startsWith('Undone') && (
+            {!toast.error && !toast.noUndo && (
               <button type="button" onClick={undo} className="h-[38px] flex-none rounded-xl bg-white px-3.5 text-sm font-extrabold text-green-dark">
                 UNDO
               </button>
@@ -380,7 +406,7 @@ export function Scoring() {
           </button>
           <button
             type="button"
-            disabled={events.length === 0}
+            disabled={!canUndo}
             onClick={undo}
             aria-label="Undo last entry"
             className="flex h-[clamp(48px,7.4dvh,64px)] items-center justify-center gap-1 rounded-2xl border-[2.5px] border-ink bg-white text-[clamp(15px,4.8vw,18px)] font-extrabold active:bg-surface disabled:opacity-35"
@@ -395,165 +421,176 @@ export function Scoring() {
       </section>
 
       {/* ---------- Sheets ---------- */}
-      <ExtrasSheet
-        open={sheet?.kind === 'extras'}
-        initial={sheet?.kind === 'extras' ? sheet.type : 'wd'}
-        ctx={ctx}
-        onClose={close}
-        onRecord={(e) => record(e)}
-        onWicket={(extra, runsBat) => setSheet({ kind: 'out', extra, runsBat })}
-      />
-      <ByesSheet
-        open={sheet?.kind === 'byes'}
-        initial={sheet?.kind === 'byes' ? sheet.type : 'b'}
-        ctx={ctx}
-        onClose={close}
-        onRecord={(e) => record(e)}
-        onWicket={(extra, runsBat) => setSheet({ kind: 'out', extra, runsBat })}
-      />
-      <OutSheet
-        open={sheet?.kind === 'out'}
-        ctx={ctx}
-        extra={sheet?.kind === 'out' ? sheet.extra : undefined}
-        runsBat={sheet?.kind === 'out' ? sheet.runsBat : 0}
-        onClose={close}
-        onConfirm={(b) => record(b)}
-      />
-      <OopsSheet
-        open={sheet?.kind === 'oops'}
-        ctx={ctx}
-        presetType={sheet?.kind === 'oops' ? sheet.type : undefined}
-        onClose={close}
-        onSave={(o, index) => {
-          const label = `Oops: ${app.name(o.fielderId)}`;
-          if (index === undefined) run({ type: 'append', events: [{ kind: 'oops', inn: inn.number, oops: o }] }, label);
-          else {
-            const e = events[index] as BallEvent;
-            run({ type: 'replace', index, event: { ...e, oops: [...(e.oops ?? []), o] } }, label);
-          }
-          close();
+      {/* If a popup ever crashes, close it and keep the pad on screen rather than blanking the page. */}
+      <ErrorBoundary
+        quiet
+        resetKey={sheet?.kind ?? 'none'}
+        onCatch={() => {
+          setSheet(null);
+          onError('That panel hit a problem and was closed. Please try again.');
         }}
-      />
-      <EditBallSheet
-        open={sheet?.kind === 'edit'}
-        ctx={ctx}
-        index={sheet?.kind === 'edit' ? sheet.index : -1}
-        onClose={close}
-        onSave={(e) => {
-          if (sheet?.kind !== 'edit') return;
-          run({ type: 'replace', index: sheet.index, event: e }, `Fixed: ${describeEvent(e, app.name)}`);
-          close();
-        }}
-        onDelete={() => {
-          if (sheet?.kind !== 'edit') return;
-          run({ type: 'delete', index: sheet.index }, `Deleted: ${describeEvent(events[sheet.index], app.name)}`);
-          close();
-        }}
-      />
-      <BowlerSheet
-        open={sheet?.kind === 'bowler' || sheet?.kind === 'bowlerFix'}
-        ctx={ctx}
-        mode={sheet?.kind === 'bowlerFix' ? 'replace' : sheet?.kind === 'bowler' ? sheet.mode : 'over'}
-        current={sheet?.kind === 'bowlerFix' ? sheet.current : undefined}
-        onClose={close}
-        onPick={(bid) => {
-          if (sheet?.kind === 'bowlerFix') {
-            const e = events[sheet.index];
-            if (e.kind === 'setBowler') run({ type: 'replace', index: sheet.index, event: { ...e, bowlerId: bid } }, `Fixed: ${app.name(bid)} bowled that over`);
+      >
+        <ExtrasSheet
+          open={sheet?.kind === 'extras'}
+          initial={sheet?.kind === 'extras' ? sheet.type : 'wd'}
+          ctx={ctx}
+          onClose={close}
+          onRecord={(e) => record(e)}
+          onWicket={(extra, runsBat) => setSheet({ kind: 'out', extra, runsBat })}
+        />
+        <ByesSheet
+          open={sheet?.kind === 'byes'}
+          initial={sheet?.kind === 'byes' ? sheet.type : 'b'}
+          ctx={ctx}
+          onClose={close}
+          onRecord={(e) => record(e)}
+          onWicket={(extra, runsBat) => setSheet({ kind: 'out', extra, runsBat })}
+        />
+        <OutSheet
+          open={sheet?.kind === 'out'}
+          ctx={ctx}
+          extra={sheet?.kind === 'out' ? sheet.extra : undefined}
+          runsBat={sheet?.kind === 'out' ? sheet.runsBat : 0}
+          onClose={close}
+          onConfirm={(b) => record(b)}
+        />
+        <OopsSheet
+          open={sheet?.kind === 'oops'}
+          ctx={ctx}
+          presetType={sheet?.kind === 'oops' ? sheet.type : undefined}
+          onClose={close}
+          onSave={(o, index) => {
+            const label = `Oops: ${app.name(o.fielderId)}`;
+            if (index === undefined) run({ type: 'append', events: [{ kind: 'oops', inn: inn.number, oops: o }] }, label);
+            else {
+              const e = events[index] as BallEvent;
+              run({ type: 'replace', index, event: { ...e, oops: [...(e.oops ?? []), o] } }, label);
+            }
             close();
-          } else if (sheet?.kind === 'bowler') {
-            record(sheet.mode === 'mid' ? { kind: 'setBowler', inn: inn.number, bowlerId: bid, midOver: true } : { kind: 'setBowler', inn: inn.number, bowlerId: bid });
-          }
-        }}
-      />
-      <OpenersSheet open={sheet?.kind === 'openers'} ctx={ctx} onClose={close} onStart={(list) => record(list)} />
-      <NewBatterSheet open={sheet?.kind === 'newBatter'} ctx={ctx} onClose={close} onPick={fixNewBatter} />
-      <RetireSheet
-        open={sheet?.kind === 'retire'}
-        ctx={ctx}
-        onClose={close}
-        onRetire={(pid, rid) => record({ kind: 'retire', inn: inn.number, playerId: pid, replacementId: rid })}
-      />
-      <TimelineSheet
-        open={sheet?.kind === 'timeline'}
-        ctx={ctx}
-        onClose={close}
-        onEditBall={(index) => setSheet({ kind: 'edit', index })}
-        onEditBowler={(index, current) => setSheet({ kind: 'bowlerFix', index, current })}
-        onDelete={(index) => {
-          run({ type: 'delete', index }, `Deleted: ${describeEvent(events[index], app.name)}`);
-        }}
-      />
-
-      <Sheet open={sheet?.kind === 'more'} onClose={close} title="More">
-        <div className="flex flex-col gap-2">
-          <button type="button" className={btn.ghost} disabled={blocked} onClick={() => record({ kind: 'swapStrike', inn: inn.number })}>
-            Swap strike
-          </button>
-          <button type="button" className={btn.ghost} disabled={blocked || !over || over.balls.length === 0} onClick={() => setSheet({ kind: 'bowler', mode: 'mid' })}>
-            Change bowler mid-over (injury)
-          </button>
-          <button type="button" className={btn.ghost} disabled={blocked} onClick={() => setSheet({ kind: 'retire' })}>
-            Retire a batter
-          </button>
-          <button type="button" className={btn.ghost} disabled={events.length === 0} onClick={() => setSheet({ kind: 'timeline' })}>
-            Fix any entry (all balls)
-          </button>
-          <button type="button" className={btn.danger} disabled={!inn.started || inn.complete} onClick={() => setSheet({ kind: 'endInnings' })}>
-            End this innings now
-          </button>
-          <button type="button" className={btn.ghost} onClick={() => navigate(`/match/${match.id}`)}>
-            Open viewer page
-          </button>
-        </div>
-      </Sheet>
-      <Sheet open={sheet?.kind === 'endInnings'} onClose={close} title="End the innings now?" tone="red">
-        <p className="text-sm">
-          Use this for bad light, rain or an agreed early finish. {teamName(meta, inn.battingTeam)} stay on {scoreText(inn)} ({inn.overs} overs). UNDO brings it back.
-        </p>
-        <div className="grid grid-cols-2 gap-2.5">
-          <button type="button" className={btn.ghost + ' min-h-14 rounded-2xl'} onClick={close}>
-            Keep playing
-          </button>
-          <button type="button" className="min-h-14 rounded-2xl bg-red font-extrabold text-white" onClick={() => record({ kind: 'endInnings', inn: inn.number })}>
-            End innings
-          </button>
-        </div>
-      </Sheet>
-      <Sheet open={sheet?.kind === 'finish'} onClose={close} title="Finish and lock the match?">
-        <p className="text-sm">
-          <strong>{state.result?.text}</strong>. After this the scorer login can't change the match any more (only the admin can reopen it), and the titles count
-          toward the season.
-        </p>
-        {state.complete && (
-          <div className="flex flex-col gap-1.5">
-            {computeAwards(state, app.cfg).map((a) => (
-              <div key={a.key} className={`rounded-xl px-3 py-2 text-sm ${HERO_TITLES.has(a.key) ? 'bg-green-tint text-green-dark' : 'bg-red-tint text-red-dark'}`}>
-                <strong>
-                  {titleName(a.key, a.label)}: {a.playerIds.map(app.name).join(' & ')}
-                </strong>{' '}
-                · <span className="text-ink">{a.stat}</span>
-              </div>
-            ))}
-          </div>
-        )}
-        <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-2.5">
-          <button type="button" className={btn.ghost + ' min-h-14 rounded-2xl'} onClick={close}>
-            Not yet
-          </button>
-          <button
-            type="button"
-            className={btn.primary}
-            onClick={() => {
-              write({ type: 'none' }, 'done');
+          }}
+        />
+        <EditBallSheet
+          open={sheet?.kind === 'edit'}
+          ctx={ctx}
+          index={sheet?.kind === 'edit' ? sheet.index : -1}
+          onClose={close}
+          onSave={(e) => {
+            if (sheet?.kind !== 'edit') return;
+            run({ type: 'replace', index: sheet.index, event: e }, `Fixed: ${describeEvent(e, app.name)}`);
+            close();
+          }}
+          onDelete={() => {
+            if (sheet?.kind !== 'edit') return;
+            run({ type: 'delete', index: sheet.index }, `Deleted: ${describeAt(sheet.index)}`);
+            close();
+          }}
+        />
+        <BowlerSheet
+          open={sheet?.kind === 'bowler' || sheet?.kind === 'bowlerFix'}
+          ctx={ctx}
+          mode={sheet?.kind === 'bowlerFix' ? 'replace' : sheet?.kind === 'bowler' ? sheet.mode : 'over'}
+          current={sheet?.kind === 'bowlerFix' ? sheet.current : undefined}
+          onClose={close}
+          onPick={(bid) => {
+            if (sheet?.kind === 'bowlerFix') {
+              const e = events[sheet.index];
+              if (e.kind === 'setBowler') run({ type: 'replace', index: sheet.index, event: { ...e, bowlerId: bid } }, `Fixed: ${app.name(bid)} bowled that over`);
               close();
-              navigate(`/match/${match.id}/awards`);
-            }}
-          >
-            Finish match
-          </button>
-        </div>
-      </Sheet>
+            } else if (sheet?.kind === 'bowler') {
+              record(sheet.mode === 'mid' ? { kind: 'setBowler', inn: inn.number, bowlerId: bid, midOver: true } : { kind: 'setBowler', inn: inn.number, bowlerId: bid });
+            }
+          }}
+        />
+        <OpenersSheet open={sheet?.kind === 'openers'} ctx={ctx} onClose={close} onStart={(list) => record(list)} />
+        <NewBatterSheet open={sheet?.kind === 'newBatter'} ctx={ctx} onClose={close} onPick={fixNewBatter} />
+        <RetireSheet
+          open={sheet?.kind === 'retire'}
+          ctx={ctx}
+          initialWho={sheet?.kind === 'retire' ? sheet.who : undefined}
+          onClose={close}
+          onRetire={(pid, rid) => record({ kind: 'retire', inn: inn.number, playerId: pid, replacementId: rid })}
+        />
+        <TimelineSheet
+          open={sheet?.kind === 'timeline'}
+          ctx={ctx}
+          onClose={close}
+          onEditBall={(index) => setSheet({ kind: 'edit', index })}
+          onEditBowler={(index, current) => setSheet({ kind: 'bowlerFix', index, current })}
+          onDelete={(index) => {
+            run({ type: 'delete', index }, `Deleted: ${describeAt(index)}`);
+          }}
+        />
+
+        <Sheet open={sheet?.kind === 'more'} onClose={close} title="More">
+          <div className="flex flex-col gap-2">
+            <button type="button" className={btn.ghost} disabled={blocked} onClick={() => record({ kind: 'swapStrike', inn: inn.number })}>
+              Swap strike
+            </button>
+            <button type="button" className={btn.ghost} disabled={blocked || !over || over.balls.length === 0} onClick={() => setSheet({ kind: 'bowler', mode: 'mid' })}>
+              Change bowler mid-over (injury)
+            </button>
+            <button type="button" className={btn.ghost} disabled={!canRetire} onClick={() => setSheet({ kind: 'retire' })}>
+              Retire a batter (not out)
+            </button>
+            <button type="button" className={btn.ghost} disabled={events.length === 0} onClick={() => setSheet({ kind: 'timeline' })}>
+              Fix any entry (all balls)
+            </button>
+            <button type="button" className={btn.danger} disabled={!inn.started || inn.complete} onClick={() => setSheet({ kind: 'endInnings' })}>
+              End this innings now
+            </button>
+            <button type="button" className={btn.ghost} onClick={() => navigate(`/match/${match.id}`)}>
+              Open viewer page
+            </button>
+          </div>
+        </Sheet>
+        <Sheet open={sheet?.kind === 'endInnings'} onClose={close} title="End the innings now?" tone="red">
+          <p className="text-sm">
+            Use this for bad light, rain or an agreed early finish. {teamName(meta, inn.battingTeam)} stay on {scoreText(inn)} ({inn.overs} overs). UNDO brings it back.
+          </p>
+          <div className="grid grid-cols-2 gap-2.5">
+            <button type="button" className={btn.ghost + ' min-h-14 rounded-2xl'} onClick={close}>
+              Keep playing
+            </button>
+            <button type="button" className="min-h-14 rounded-2xl bg-red font-extrabold text-white" onClick={() => record({ kind: 'endInnings', inn: inn.number })}>
+              End innings
+            </button>
+          </div>
+        </Sheet>
+        <Sheet open={sheet?.kind === 'finish'} onClose={close} title="Finish and lock the match?">
+          <p className="text-sm">
+            <strong>{state.result?.text}</strong>. After this the scorer login can't change the match any more (only the admin can reopen it), and the titles count
+            toward the season.
+          </p>
+          {state.complete && (
+            <div className="flex flex-col gap-1.5">
+              {computeAwards(state, app.cfg).map((a) => (
+                <div key={a.key} className={`rounded-xl px-3 py-2 text-sm ${HERO_TITLES.has(a.key) ? 'bg-green-tint text-green-dark' : 'bg-red-tint text-red-dark'}`}>
+                  <strong>
+                    {titleName(a.key, a.label)}: {a.playerIds.map(app.name).join(' & ')}
+                  </strong>{' '}
+                  · <span className="text-ink">{a.stat}</span>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-2.5">
+            <button type="button" className={btn.ghost + ' min-h-14 rounded-2xl'} onClick={close}>
+              Not yet
+            </button>
+            <button
+              type="button"
+              className={btn.primary}
+              onClick={() => {
+                write({ type: 'none' }, 'done');
+                close();
+                navigate(`/match/${match.id}/awards`);
+              }}
+            >
+              Finish match
+            </button>
+          </div>
+        </Sheet>
+      </ErrorBoundary>
     </Page>
   );
 }

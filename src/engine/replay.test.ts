@@ -330,3 +330,96 @@ describe('undo, edit and delete', () => {
     expect(s.warnings.some((w) => /two overs in a row/.test(w))).toBe(true);
   });
 });
+
+describe('retired not out', () => {
+  const retire = (playerId: string, replacementId: string, inn: InningsNo = 1): MatchEvent => ({ kind: 'retire', inn, playerId, replacementId });
+
+  it('is not a wicket: the score and wickets stay, the batter keeps their runs and shows as retired', () => {
+    const s = replay(meta, [...start1, run(4), run(1), retire('a1', 'a3')]);
+    expect(inn1(s).wickets).toBe(0);
+    expect(inn1(s).runs).toBe(5);
+    expect(inn1(s).fow).toHaveLength(0);
+    // the 4 keeps a1 on strike, so a1 also faces the single
+    expect(bat(s, 'a1')).toMatchObject({ runs: 5, balls: 2, out: false, retired: true });
+    expect(s.warnings).toEqual([]);
+  });
+
+  it('puts the replacement at the same end', () => {
+    // after the 4 and the single, a2 is on strike; if a2 retires, a3 takes strike
+    const s = replay(meta, [...start1, run(4), run(1), retire('a2', 'a3')]);
+    expect(inn1(s).strikerId).toBe('a3');
+    expect(inn1(s).nonStrikerId).toBe('a1');
+    const s2 = replay(meta, [...start1, run(4), run(1), retire('a1', 'a3')]);
+    expect(inn1(s2).strikerId).toBe('a2');
+    expect(inn1(s2).nonStrikerId).toBe('a3');
+  });
+
+  it('can retire between overs, before the next bowler is picked', () => {
+    const s = replay(meta, [...start1, run(1), run(0), run(0), run(0), run(0), run(0), retire('a1', 'a3')]);
+    expect(s.needs).toBe('bowler');
+    expect(s.warnings).toEqual([]);
+    expect(inn1(s).strikerId).toBeDefined();
+  });
+
+  it('the retired batter can come back later, and is then batting again (not "retired")', () => {
+    const s = replay(meta, [...start1, run(4), retire('a1', 'a3'), run(1), retire('a2', 'a1')]);
+    expect(s.warnings).toEqual([]);
+    expect(bat(s, 'a1')).toMatchObject({ runs: 4, out: false, retired: false });
+    expect(bat(s, 'a2')).toMatchObject({ retired: true, out: false });
+    expect([inn1(s).strikerId, inn1(s).nonStrikerId]).toContain('a1');
+  });
+
+  it('a retired batter can come in as the next batter after a wicket, with no warning', () => {
+    const s = replay(meta, [
+      ...start1,
+      run(4),
+      retire('a1', 'a3'),
+      out({ how: 'bowled', outId: 'a3', newBatterId: 'a1' }),
+    ]);
+    expect(inn1(s).wickets).toBe(1);
+    expect(s.warnings).toEqual([]);
+    expect(bat(s, 'a1')).toMatchObject({ runs: 4, retired: false, out: false });
+    expect(bat(s, 'a3')).toMatchObject({ out: true });
+  });
+
+  it('a retired batter who comes back and is later dismissed is simply out', () => {
+    const s = replay(meta, [
+      ...start1,
+      run(4),
+      retire('a1', 'a3'),
+      run(0),
+      out({ how: 'bowled', outId: 'a3', newBatterId: 'a1' }),
+      out({ how: 'bowled', outId: 'a1', newBatterId: 'a4' }),
+    ]);
+    expect(bat(s, 'a1')).toMatchObject({ out: true, retired: false });
+    expect(inn1(s).wickets).toBe(2);
+  });
+
+  it('refuses a replacement who is already batting or already out', () => {
+    const same = replay(meta, [...start1, run(1), retire('a1', 'a2')]);
+    expect(same.warnings.some((w) => /already batting/.test(w))).toBe(true);
+    expect(bat(same, 'a1').retired).toBe(false);
+    const dead = replay(meta, [...start1, out({ how: 'bowled', outId: 'a1', newBatterId: 'a3' }), retire('a2', 'a1')]);
+    expect(dead.warnings.some((w) => /already out/.test(w))).toBe(true);
+    expect(bat(dead, 'a2').retired).toBe(false);
+  });
+
+  it('ignores a retire for someone who is not batting', () => {
+    const s = replay(meta, [...start1, retire('a4', 'a3')]);
+    expect(s.warnings.some((w) => /isn't batting/.test(w))).toBe(true);
+  });
+
+  it('works for either team: the second innings too', () => {
+    const second: MatchEvent[] = [...start1, run(6), { kind: 'endInnings', inn: 1 }, openers('b1', 'b2', 2), bowl('a1', 2), run(2, 2), retire('b1', 'b3', 2)];
+    const s = replay(meta, second);
+    expect(s.innings[1].batters.find((b) => b.id === 'b1')).toMatchObject({ retired: true, out: false, runs: 2 });
+    expect(s.innings[1].wickets).toBe(0);
+    expect(s.warnings).toEqual([]);
+  });
+
+  it('undo (removing the retire) puts the batter back exactly', () => {
+    const before = [...start1, run(4), run(1)];
+    const after = appendEvent(before, retire('a1', 'a3'));
+    expect(replay(meta, undoLast(after))).toEqual(replay(meta, before));
+  });
+});

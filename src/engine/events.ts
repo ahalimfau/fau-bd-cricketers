@@ -48,7 +48,7 @@ export function describeEvent(e: MatchEvent, name: (id: string) => string): stri
     case 'swapStrike':
       return 'Strike swapped';
     case 'retire':
-      return `${name(e.playerId)} retired`;
+      return `${name(e.playerId)} retired not out, ${name(e.replacementId)} in`;
     case 'endInnings':
       return 'Innings ended';
     case 'oops':

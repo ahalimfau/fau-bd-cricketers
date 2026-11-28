@@ -1,8 +1,9 @@
-import { lazy, Suspense } from 'react';
-import { HashRouter, Route, Routes } from 'react-router-dom';
+import { lazy, Suspense, type ReactNode } from 'react';
+import { HashRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { AppDataProvider } from './data/hooks';
 import { isFirebaseConfigured } from './firebase';
 import { Home } from './screens/Home';
+import { ErrorBoundary } from './ui/ErrorBoundary';
 import { Loading, Page } from './ui/kit';
 
 // Hash URLs (#/match/abc) survive a refresh on GitHub Pages, which has no
@@ -30,6 +31,12 @@ function NotFound() {
   );
 }
 
+/** A crash on one screen shows a recovery page (and clears itself when you navigate) instead of a blank screen. */
+function Guard({ children }: { children: ReactNode }) {
+  const { pathname } = useLocation();
+  return <ErrorBoundary resetKey={pathname}>{children}</ErrorBoundary>;
+}
+
 export function App() {
   if (!isFirebaseConfigured) {
     return (
@@ -41,25 +48,27 @@ export function App() {
   return (
     <AppDataProvider>
       <HashRouter>
-        <Suspense fallback={<Page><Loading /></Page>}>
-          <Routes>
-            <Route path="/" element={<Home />} />
-            <Route path="/login" element={<Login />} />
-            <Route path="/new" element={<NewMatch />} />
-            <Route path="/score/:id" element={<Scoring />} />
-            <Route path="/match/:id" element={<MatchView />} />
-            <Route path="/match/:id/scorecard" element={<Scorecard />} />
-            <Route path="/match/:id/awards" element={<Awards />} />
-            <Route path="/matches" element={<Matches />} />
-            <Route path="/players" element={<Players />} />
-            <Route path="/players/:id" element={<PlayerProfile />} />
-            <Route path="/shame" element={<Awards />} />
-            <Route path="/stats" element={<Stats />} />
-            <Route path="/settings" element={<Settings />} />
-            <Route path="/check" element={<SetupCheck />} />
-            <Route path="*" element={<NotFound />} />
-          </Routes>
-        </Suspense>
+        <Guard>
+          <Suspense fallback={<Page><Loading /></Page>}>
+            <Routes>
+              <Route path="/" element={<Home />} />
+              <Route path="/login" element={<Login />} />
+              <Route path="/new" element={<NewMatch />} />
+              <Route path="/score/:id" element={<Scoring />} />
+              <Route path="/match/:id" element={<MatchView />} />
+              <Route path="/match/:id/scorecard" element={<Scorecard />} />
+              <Route path="/match/:id/awards" element={<Awards />} />
+              <Route path="/matches" element={<Matches />} />
+              <Route path="/players" element={<Players />} />
+              <Route path="/players/:id" element={<PlayerProfile />} />
+              <Route path="/shame" element={<Awards />} />
+              <Route path="/stats" element={<Stats />} />
+              <Route path="/settings" element={<Settings />} />
+              <Route path="/check" element={<SetupCheck />} />
+              <Route path="*" element={<NotFound />} />
+            </Routes>
+          </Suspense>
+        </Guard>
       </HashRouter>
     </AppDataProvider>
   );
